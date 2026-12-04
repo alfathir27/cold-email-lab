@@ -1,0 +1,215 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Cold Email Lab</title>
+<style>
+  :root { --b:#c8c8c8; --mono: ui-monospace, "SF Mono", Menlo, Consolas, "Liberation Mono", monospace; }
+  * { box-sizing: border-box; }
+  body { margin: 0; font: 13px/1.35 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; color:#111; background:#fff; }
+  header { display:flex; align-items:baseline; gap:12px; padding:6px 10px; border-bottom:1px solid var(--b); }
+  header h1 { font-size:14px; margin:0; }
+  header span { color:#666; font-size:12px; }
+  main { padding:8px 10px; }
+  table { border-collapse: collapse; width:100%; }
+  th, td { border:1px solid var(--b); padding:3px 5px; vertical-align: top; text-align:left; }
+  th { background:#f2f2f2; font-weight:600; font-size:11px; white-space:nowrap; }
+  .grid-in td { padding:0; }
+  .grid-in th { width:90px; }
+  input, select { font: inherit; border:0; width:100%; padding:4px 5px; background:#fffef4; }
+  input:focus, select:focus { outline:2px solid #111; outline-offset:-2px; }
+  .num, .num input { font-family: var(--mono); text-align:right; font-variant-numeric: tabular-nums; }
+  .w input { width:56px; }
+  .bar { display:flex; gap:10px; align-items:center; margin:8px 0; flex-wrap:wrap; }
+  button { font:inherit; font-size:12px; border:1px solid #111; background:#fff; padding:3px 10px; cursor:pointer; }
+  button.primary { background:#111; color:#fff; }
+  button:disabled { opacity:.4; cursor:default; }
+  .status { font-family: var(--mono); font-size:12px; color:#444; }
+  .err { color:#b00020; }
+  .rubric { margin-top:8px; }
+  .rubric td.rule { color:#444; font-size:12px; }
+  #out { margin-top:4px; }
+  #out td.total { font-family:var(--mono); font-size:26px; font-weight:800; text-align:right; width:84px; letter-spacing:-1px; }
+  #out tr.top td { background:#f6fbe9; }
+  #out tr.top td.total { background:#111; color:#fff; }
+  .rk { font-family:var(--mono); width:44px; white-space:nowrap; }
+  .tag { display:inline-block; font-size:10px; font-weight:700; border:1px solid currentColor; padding:0 3px; margin-top:2px; }
+  .subj { font-weight:600; }
+  .body { color:#222; margin-top:2px; max-width:520px; }
+  .meta { color:#777; font-size:11px; font-family:var(--mono); }
+  td.sig { width:74px; font-family:var(--mono); font-size:12px; text-align:right; }
+  .track { height:5px; background:#e6e6e6; margin-top:3px; }
+  .fill { height:5px; background:#111; }
+  .fill.mid { background:#888; }
+  .fill.zero { background:transparent; }
+  td.sig.fail { color:#b00020; }
+  th.weak { background:#ffe3e3; }
+</style>
+</head>
+<body>
+<header>
+  <h1>Cold Email Lab</h1>
+  <span>six deterministic variants, scored against an explicit rubric</span>
+</header>
+<main>
+  <form id="f" autocomplete="off">
+    <table class="grid-in">
+      <tr><th>Offer *</th><td><input name="offer" required maxlength="300" placeholder="we write post-purchase email flows for new Shopify stores"></td>
+          <th>Persona *</th><td><input name="persona" required maxlength="300" placeholder="Shopify founders"></td></tr>
+      <tr><th>Trigger *</th><td><input name="trigger" required maxlength="300" placeholder="just launched a Shopify store"></td>
+          <th>Proof</th><td><input name="proof" maxlength="300" placeholder="lifted repeat orders 22% for Northwind Coffee"></td></tr>
+      <tr><th>Tone</th><td><select name="tone"><option>direct</option><option>warm</option><option>blunt</option></select></td>
+          <th></th><td></td></tr>
+    </table>
+    <div class="bar">
+      <button class="primary" type="submit">Generate</button>
+      <button type="button" id="rewrite" disabled>Rewrite stricter</button>
+      <button type="button" id="export" disabled>Export CSV</button>
+      <span class="status" id="status">Ctrl+Enter to generate</span>
+    </div>
+  </form>
+
+  <table class="rubric">
+    <thead><tr><th>Signal</th><th>Rule</th><th class="num">Weight</th></tr></thead>
+    <tbody id="rubric"></tbody>
+  </table>
+
+  <table id="out" style="margin-top:10px"><thead id="outh"></thead><tbody id="outb"></tbody></table>
+</main>
+<script>
+"use strict";
+const $ = (s) => document.querySelector(s);
+const el = (tag, cls, text) => { const e = document.createElement(tag); if (cls) e.className = cls; if (text != null) e.textContent = text; return e; };
+let SIGNALS = [];
+let weights = {};
+let state = null;   // last server response
+let lastPayload = null;
+
+function inputs() {
+  const fd = new FormData($("#f"));
+  return { offer: fd.get("offer"), proof: fd.get("proof"), persona: fd.get("persona"),
+           trigger: fd.get("trigger"), tone: fd.get("tone") };
+}
+function setStatus(msg, err) { const s = $("#status"); s.textContent = msg; s.className = "status" + (err ? " err" : ""); }
+
+function totalOf(scores) {
+  let wsum = 0, pts = 0;
+  for (const s of SIGNALS) { wsum += weights[s.key]; pts += weights[s.key] * scores[s.key] / 10; }
+  return wsum > 0 ? Math.round(pts * 1000 / wsum) / 10 : 0;
+}
+function weakest(variants, exclude) {
+  let best = null, loss = 0;
+  for (const s of SIGNALS) {
+    if (exclude.includes(s.key)) continue;
+    const l = variants.reduce((a, v) => a + weights[s.key] * (10 - v.scores[s.key]) / 10, 0);
+    if (l > loss + 1e-9) { best = s.key; loss = l; }
+  }
+  return best;
+}
+
+function renderRubric() {
+  const tb = $("#rubric"); tb.textContent = "";
+  for (const s of SIGNALS) {
+    const tr = el("tr");
+    tr.append(el("td", null, s.label), el("td", "rule", s.rule));
+    const td = el("td", "num w");
+    const inp = el("input"); inp.type = "number"; inp.min = "0"; inp.max = "1000"; inp.step = "1";
+    inp.value = weights[s.key];
+    inp.addEventListener("input", () => {
+      const v = parseFloat(inp.value);
+      weights[s.key] = Number.isFinite(v) && v >= 0 ? Math.min(v, 1000) : 0;
+      rescore();
+    });
+    td.append(inp); tr.append(td); tb.append(tr);
+  }
+}
+
+function rescore() {
+  if (!state) return;
+  for (const v of state.variants) v.total = totalOf(v.scores);
+  state.variants.sort((a, b) => b.total - a.total || (a.id < b.id ? -1 : 1));
+  state.variants.forEach((v, i) => { v.rank = i + 1; v.top = i === 0; });
+  state.weakest = weakest(state.variants, state.fixes);
+  renderOut();
+}
+
+function renderOut() {
+  const h = $("#outh"), b = $("#outb");
+  h.textContent = ""; b.textContent = "";
+  if (!state) return;
+  const hr = el("tr");
+  hr.append(el("th", null, "#"), el("th", "num", "TOTAL"), el("th", null, "Variant"));
+  for (const s of SIGNALS) {
+    const th = el("th", "num" + (s.key === state.weakest ? " weak" : ""), s.label);
+    th.title = s.rule + " (weight " + weights[s.key] + ")";
+    th.append(el("div", "meta", "w" + weights[s.key]));
+    hr.append(th);
+  }
+  h.append(hr);
+  for (const v of state.variants) {
+    const tr = el("tr", v.top ? "top" : "");
+    const rk = el("td", "rk", String(v.rank));
+    if (v.top) { rk.append(el("br")); rk.append(el("span", "tag", "TOP")); }
+    tr.append(rk, el("td", "total", v.total.toFixed(1)));
+    const c = el("td");
+    c.append(el("div", "subj", v.subject), el("div", "body", v.body),
+             el("div", "meta", `${v.id} · ${v.angle} · ${v.word_count}w · ${v.cta_count} cta`));
+    tr.append(c);
+    for (const s of SIGNALS) {
+      const raw = v.scores[s.key];
+      const pts = weights[s.key] * raw / 10;
+      const td = el("td", "sig" + (raw === 0 ? " fail" : ""));
+      td.append(el("div", null, (Math.round(pts * 10) / 10) + "/" + weights[s.key]));
+      const tk = el("div", "track"), fl = el("div", "fill" + (raw === 0 ? " zero" : raw < 10 ? " mid" : ""));
+      fl.style.width = (raw * 10) + "%"; tk.append(fl); td.append(tk);
+      td.title = s.label + ": raw " + raw + "/10";
+      tr.append(td);
+    }
+    b.append(tr);
+  }
+  const label = (k) => (SIGNALS.find((s) => s.key === k) || {}).label || k;
+  const fixed = state.fixes.length ? state.fixes.map(label).join(", ") : "none";
+  setStatus(`fixes applied: ${fixed} | weakest now: ${state.weakest ? label(state.weakest) : "none"}`);
+  $("#rewrite").disabled = !state.weakest;
+  $("#export").disabled = false;
+}
+
+async function post(path, body) {
+  const r = await fetch(path, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
+  if (!r.ok) { let m = r.status + ""; try { m = (await r.json()).error || m; } catch (_) {} throw new Error(m); }
+  return r;
+}
+
+async function generate(rewrite) {
+  const base = rewrite && lastPayload ? lastPayload : { ...inputs(), fixes: [] };
+  const payload = { ...base, fixes: rewrite && state ? state.fixes : [], weights };
+  try {
+    const r = await post(rewrite ? "/api/rewrite" : "/api/generate", payload);
+    state = await r.json();
+    lastPayload = { ...base, fixes: state.fixes };
+    renderOut();
+  } catch (e) { setStatus("error: " + e.message, true); }
+}
+
+$("#f").addEventListener("submit", (e) => { e.preventDefault(); generate(false); });
+$("#f").addEventListener("keydown", (e) => { if (e.key === "Enter" && (e.ctrlKey || e.metaKey)) { e.preventDefault(); generate(false); } });
+$("#rewrite").addEventListener("click", () => generate(true));
+$("#export").addEventListener("click", async () => {
+  if (!lastPayload) return;
+  try {
+    const r = await post("/api/export", { ...lastPayload, weights });
+    const url = URL.createObjectURL(await r.blob());
+    const a = el("a"); a.href = url; a.download = "cold-email-variants.csv";
+    document.body.append(a); a.click(); a.remove(); URL.revokeObjectURL(url);
+  } catch (e) { setStatus("error: " + e.message, true); }
+});
+
+fetch("/api/rubric").then((r) => r.json()).then((d) => {
+  SIGNALS = d.signals;
+  for (const s of SIGNALS) weights[s.key] = s.weight;
+  renderRubric();
+}).catch(() => setStatus("could not load rubric", true));
+</script>
+</body>
+</html>
